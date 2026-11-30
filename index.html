@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sohbet</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1c1e21; --muted:#6b7280; --accent:#2563eb; --mine:#dbeafe; --border:#e5e7eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --card:#1e2127; --text:#e8eaed; --muted:#9aa0a6; --accent:#60a5fa; --mine:#1e3a5f; --border:#2c3038; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; border-radius: 8px; padding: 8px 14px; background: var(--accent); color: #fff; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
+  button.danger { background: #dc2626; }
+  input[type=text] { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); }
+  .hidden { display: none !important; }
+  #join { max-width: 360px; margin: 12vh auto; padding: 24px; background: var(--card); border-radius: 14px; display: grid; gap: 12px; }
+  #join h1 { margin: 0 0 4px; font-size: 22px; }
+  #app { height: 100%; display: flex; flex-direction: column; max-width: 720px; margin: 0 auto; background: var(--card); }
+  header { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header .title { font-weight: 600; flex: 1; min-width: 100px; }
+  #voicebar { padding: 8px 12px; font-size: 14px; color: var(--muted); border-bottom: 1px solid var(--border); }
+  #msgs { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 80%; padding: 8px 10px; border-radius: 12px; background: var(--bg); align-self: flex-start; word-break: break-word; }
+  .msg.mine { align-self: flex-end; background: var(--mine); }
+  .msg .who { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .msg img { max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin-top: 4px; cursor: zoom-in; }
+  .sys { align-self: center; font-size: 12px; color: var(--muted); }
+  form { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  #err { color: #dc2626; font-size: 14px; min-height: 18px; }
+</style>
+</head>
+<body>
+
+<div id="join">
+  <h1>Sohbete katıl</h1>
+  <input id="name" type="text" placeholder="Adın" maxlength="24" autocomplete="nickname">
+  <input id="room" type="text" placeholder="Oda adı (boş bırakırsan rastgele oluşur)" maxlength="40">
+  <button id="joinBtn">Katıl</button>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <span class="title" id="roomTitle"></span>
+    <button class="ghost" id="copyBtn">Linki kopyala</button>
+    <button id="voiceBtn">🎤 Sesli katıl</button>
+    <button class="ghost hidden" id="muteBtn">Sesi kapat</button>
+  </header>
+  <div id="voicebar" class="hidden"></div>
+  <div id="err"></div>
+  <div id="msgs"></div>
+  <form id="form">
+    <button type="button" class="ghost" id="photoBtn" title="Fotoğraf gönder">📷</button>
+    <input type="file" id="file" accept="image/*" class="hidden">
+    <input type="text" id="text" placeholder="Mesaj yaz..." autocomplete="off">
+    <button type="submit">Gönder</button>
+  </form>
+  <div id="audios"></div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const socket = io();
+let myId = null, roomName = "", myName = "";
+let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+let localStream = null;
+const pcs = new Map();      // peerId -> RTCPeerConnection
+const pending = new Map();  // peerId -> bekleyen ICE adayları
+
+fetch("/ice").then(r => r.json()).then(s => { iceServers = s; }).catch(() => {});
+
+// ---------- Katılma ----------
+$("name").value = localStorage.getItem("name") || "";
+$("room").value = decodeURIComponent(location.hash.slice(1));
+
+function randomRoom() {
+  return Math.random().toString(36).slice(2, 8);
+}
+
+$("joinBtn").onclick = () => {
+  const name = $("name").value.trim() || "Misafir";
+  const room = $("room").value.trim() || randomRoom();
+  localStorage.setItem("name", name);
+  socket.emit("join", { room, name }, (info) => {
+    myId = info.id; roomName = info.room; myName = name;
+    location.hash = roomName;
+    $("roomTitle").textContent = "# " + roomName;
+    $("join").classList.add("hidden");
+    $("app").classList.remove("hidden");
+    info.history.forEach(addMessage);
+    renderVoiceList(info.voice);
+    scrollDown();
+  });
+};
+["name", "room"].forEach(id => $(id).addEventListener("keydown", e => { if (e.key === "Enter") $("joinBtn").click(); }));
+
+$("copyBtn").onclick = async () => {
+  const link = location.origin + "/#" + roomName;
+  try { await navigator.clipboard.writeText(link); $("copyBtn").textContent = "Kopyalandı"; }
+  catch { prompt("Linki kopyala:", link); }
+  setTimeout(() => ($("copyBtn").textContent = "Linki kopyala"), 1500);
+};
+
+// ---------- Mesajlaşma ----------
+function addMessage(m) {
+  const div = document.createElement("div");
+  div.className = "msg" + (m.id === myId ? " mine" : "");
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = m.name + " · " + new Date(m.time).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+  div.appendChild(who);
+  if (m.text) { const t = document.createElement("div"); t.textContent = m.text; div.appendChild(t); }
+  if (m.image && /^data:image\/(jpeg|png|webp);base64,/.test(m.image)) {
+    const img = document.createElement("img");
+    img.src = m.image;
+    img.onclick = () => window.open(m.image);
+    img.onload = scrollDown;
+    div.appendChild(img);
+  }
+  $("msgs").appendChild(div);
+}
+function addSystem(text) {
+  const d = document.createElement("div");
+  d.className = "sys"; d.textContent = text;
+  $("msgs").appendChild(d); scrollDown();
+}
+function scrollDown() { const el = $("msgs"); el.scrollTop = el.scrollHeight; }
+
+socket.on("chat", (m) => { addMessage(m); scrollDown(); });
+socket.on("system", addSystem);
+
+$("form").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  socket.emit("chat", { text });
+  $("text").value = "";
+};
+
+// Fotoğraf: tarayıcıda küçültüp gönder
+$("photoBtn").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const f = $("file").files[0];
+  $("file").value = "";
+  if (!f) return;
+  try {
+    const dataUrl = await resizeImage(f, 1280, 0.8);
+    socket.emit("chat", { image: dataUrl, text: $("text").value.trim() || undefined });
+    $("text").value = "";
+  } catch { showErr("Fotoğraf okunamadı."); }
+};
+
+function resizeImage(file, maxSide, quality) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+function showErr(t) { $("err").textContent = t; setTimeout(() => ($("err").textContent = ""), 5000); }
+
+// ---------- Sesli görüşme (WebRTC) ----------
+function createPC(peerId) {
+  const pc = new RTCPeerConnection({ iceServers });
+  pc.onicecandidate = (e) => {
+    if (e.candidate) socket.emit("signal", { to: peerId, data: { candidate: e.candidate } });
+  };
+  pc.ontrack = (e) => {
+    let a = document.getElementById("a-" + peerId);
+    if (!a) { a = document.createElement("audio"); a.id = "a-" + peerId; a.autoplay = true; $("audios").appendChild(a); }
+    a.srcObject = e.streams[0];
+  };
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  pcs.set(peerId, pc);
+  return pc;
+}
+
+function closePeer(peerId) {
+  const pc = pcs.get(peerId);
+  if (pc) pc.close();
+  pcs.delete(peerId);
+  pending.delete(peerId);
+  const a = document.getElementById("a-" + peerId);
+  if (a) a.remove();
+}
+
+async function flushCandidates(peerId, pc) {
+  for (const c of pending.get(peerId) || []) await pc.addIceCandidate(c).catch(() => {});
+  pending.delete(peerId);
+}
+
+$("voiceBtn").onclick = async () => {
+  if (localStream) return leaveVoice();
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    return showErr("Mikrofon izni verilmedi veya site HTTPS değil.");
+  }
+  $("voiceBtn").textContent = "📞 Ayrıl";
+  $("voiceBtn").classList.add("danger");
+  $("muteBtn").classList.remove("hidden");
+  socket.emit("voice-join", null, async (peers) => {
+    for (const p of peers) {
+      const pc = createPC(p.id);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit("signal", { to: p.id, data: { sdp: pc.localDescription } });
+    }
+  });
+};
+
+function leaveVoice() {
+  socket.emit("voice-leave");
+  [...pcs.keys()].forEach(closePeer);
+  localStream.getTracks().forEach(t => t.stop());
+  localStream = null;
+  $("voiceBtn").textContent = "🎤 Sesli katıl";
+  $("voiceBtn").classList.remove("danger");
+  $("muteBtn").classList.add("hidden");
+  $("muteBtn").textContent = "Sesi kapat";
+}
+
+$("muteBtn").onclick = () => {
+  if (!localStream) return;
+  const track = localStream.getAudioTracks()[0];
+  track.enabled = !track.enabled;
+  $("muteBtn").textContent = track.enabled ? "Sesi kapat" : "Sesi aç";
+};
+
+socket.on("signal", async ({ from, data }) => {
+  if (!localStream) return;
+  let pc = pcs.get(from);
+  if (data.sdp) {
+    if (data.sdp.type === "offer") {
+      if (pc) closePeer(from);
+      const queued = pending.get(from);
+      pc = createPC(from);
+      if (queued) pending.set(from, queued);
+      await pc.setRemoteDescription(data.sdp);
+      await flushCandidates(from, pc);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit("signal", { to: from, data: { sdp: pc.localDescription } });
+    } else if (pc) {
+      await pc.setRemoteDescription(data.sdp);
+      await flushCandidates(from, pc);
+    }
+  } else if (data.candidate) {
+    if (pc && pc.remoteDescription) await pc.addIceCandidate(data.candidate).catch(() => {});
+    else { if (!pending.has(from)) pending.set(from, []); pending.get(from).push(data.candidate); }
+  }
+});
+
+socket.on("voice-left", closePeer);
+socket.on("voice-list", renderVoiceList);
+
+function renderVoiceList(list) {
+  const bar = $("voicebar");
+  if (!list || !list.length) { bar.classList.add("hidden"); return; }
+  bar.classList.remove("hidden");
+  bar.textContent = "🔊 Sesli görüşmede: " + list.map(p => p.name + (p.id === myId ? " (sen)" : "")).join(", ");
+}
+</script>
+</body>
+</html>
